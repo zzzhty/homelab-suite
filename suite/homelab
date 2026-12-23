@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Minimal single-host Compose entry point for the starter components."""
+
+import argparse
+from functools import partial
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import apply_guard
+import apply_history
+import effective_plan
+from instance_paths import instance_path
+from instance_config import (DEFAULT_SERVICES, IMMICH_SERVICES, PROJECT, SERVICES, WEB_PORTS,
+                             private_config, storage_paths, validate_inputs)
+
+ROOT = Path(__file__).resolve().parent
+OWNER_LABEL = "io.homelab-suite.instance-v1"
+RUN = {
+    "validate": ("config", "--quiet"),
+    "apply": ("up", "-d", "--no-deps"),
+    "status": ("ps", "--all"),
+    "stop": ("stop",),
+}
+
+
+def docker_output(env, *args, pass_fds=()):
+    message = f"Docker ownership check failed ({' '.join(args[:2])}); cannot verify resource identity"
+    try:
+        result = subprocess.run(["docker", *args], env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=30, pass_fds=pass_fds)
+        if result.returncode or len(result.stdout) > 256 * 1024:
+            raise ValueError(message)
+        return result.stdout.decode().strip()
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        raise ValueError(message) from None
+
+
+def owner_value(instance):
+    return hashlib.sha256(os.fsencode(instance)).hexdigest()
+
+
+def inspect_owner(env, project, instance):
+    actual = docker_output(env, "volume", "inspect", "--format",
+                           '{{ index .Labels "' + OWNER_LABEL + '" }}', project + "-instance-owner")
+    if actual != owner_value(instance):
+        raise ValueError("project is not bound to this instance directory; use its original directory "
+                         "or choose a new project name")
+
+
+def verify_project(env, project, instance):
+    marker = project + "-instance-owner"
+    volumes = apply_guard.names(docker_output(env, "volume", "ls", "--quiet", "--filter", f"name={marker}"))
+    if marker in volumes:
+        inspect_owner(env, project, instance)
+        return True
+    project_filter = f"label=com.docker.compose.project={project}"
+    for kind in (("container", "ls", "--all"), ("network", "ls"), ("volume", "ls")):
+        if docker_output(env, *kind, "--quiet", "--filter", project_filter):
+            raise ValueError("project already has untracked Compose resources; verify them out of band "
+                             "or choose a new project name")
+    return False
+
+
+def check_original_project(docker, instance, project, owned):
+    marker = project + "-instance-owner"
+    markers = docker("volume", "ls", "--quiet", "--filter", f"label={OWNER_LABEL}={owner_value(instance)}")
+    names = apply_guard.names(markers)
+    if names - {marker}:
+        raise ValueError("this instance is already bound to a different project; restore the original project suffix")
+    if (marker in names) != owned:
+        raise ValueError("Docker ownership inventory changed; verify the original project before retrying")
+
+
+def apply_selection(argv, env, project, instance, snapshot, resources, credentials):
+    docker = partial(docker_output, env)
+    with apply_history.state(instance, update=True) as state:
+        if apply_history.has_other_project(state, project):
+            raise ValueError("this instance has local history for another project; restore the original project suffix")
+        record = apply_history.load(state, project)
+        apply_guard.check_requested(snapshot, record)
+        owned = verify_project(env, project, instance)
+        check_original_project(docker, instance, project, owned)
+        found = apply_guard.preflight(docker, project, instance, snapshot, resources, record, owned)
+        generations = record["volumes"] | found
+        pending = {**record, "pending": snapshot, "volumes": generations, "claim_pending": False}
+        # Docker writers retain the lock if the launcher exits before they do.
+        lock_fds = (state,)
+        if not owned:
+            apply_history.save(state, project, {**pending, "claim_pending": True})
+            docker("volume", "create", "--label", f"{OWNER_LABEL}={owner_value(instance)}",
+                   project + "-instance-owner", pass_fds=lock_fds)
+            # Volume creation may return an existing marker if we lost a claim race.
+            inspect_owner(env, project, instance)
+        # Persist the verified claim before Compose can create any project resources.
+        apply_history.save(state, project, pending)
+        if record["successful"]:
+            print("Comparison with the last successful local apply:")
+            print("\n".join(effective_plan.compare(snapshot, record["successful"])))
+        print("Applying selected services:", ", ".join(snapshot), flush=True)
+        command = RUN["apply"]
+        if "immich" in snapshot:
+            command = ("up", "-d", "--wait", "--wait-timeout", "180")
+        try:
+            result = subprocess.run([*argv, *command, *snapshot], env=env | credentials, pass_fds=lock_fds,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            raise ValueError("Docker Compose could not start; apply remains pending") from None
+        try:
+            found = apply_guard.volumes(docker, project, resources["volumes"], generations,
+                                        required=result.returncode == 0)
+            if result.returncode and found.keys() - generations.keys():
+                # A failed Compose up can create and initialize volumes before exiting.
+                apply_history.save(state, project, {**pending, "volumes": generations | found})
+        except ValueError as exc:
+            print(f"homelab: incomplete apply; local baseline not updated: {exc}", file=sys.stderr)
+            return result.returncode or 1
+        if result.returncode == 0:
+            apply_history.save(state, project, {**pending, "successful": record["successful"] | snapshot,
+                                               "volumes": generations | found, "pending": None})
+            return 0
+        print("homelab: Docker Compose failed; incomplete apply, local baseline not updated. "
+              "Use status and check application logs privately.", file=sys.stderr)
+        return result.returncode
+
+
+class ManagementParser(argparse.ArgumentParser):
+    def error(self, message, *, safe=False):
+        # argparse's generated errors can quote user-supplied values.
+        super().error(message if safe else "invalid arguments; see --help for usage")
+
+
+def main():
+    if sys.argv[1:2] in (["template"], ["onboard"]):
+        from onboard import setup
+        try:
+            return setup(sys.argv[1:])
+        except (KeyboardInterrupt, EOFError):
+            print("\nSetup cancelled.", file=sys.stderr)
+            return 130
+        except (OSError, ValueError) as exc:
+            print(f"homelab: {exc}", file=sys.stderr)
+            return 1
+    parser = ManagementParser(description=__doc__, epilog=(
+        "New here? Run homelab onboard for guided setup or homelab template to print "
+        "a private.toml example. Use either command with --help for options."))
+    parser.add_argument("action", choices=("validate", "plan", "apply", "status", "stop"))
+    parser.add_argument("--instance", required=True)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--private-config", action="store_true",
+                           help="Read project and services from the instance's private.toml")
+    selection.add_argument("--project", help="Instance suffix; prefixed with homelab-")
+    parser.add_argument("services", nargs="*", metavar="SERVICE")
+    args = parser.parse_intermixed_args()
+    if any(service not in SERVICES for service in args.services):
+        parser.error("unknown service; choose from " + ", ".join(SERVICES), safe=True)
+    if args.private_config and args.services:
+        parser.error("choose services in private.toml or use --project with explicit services", safe=True)
+    try:
+        if os.getuid() == 0 or os.getgid() == 0:
+            raise ValueError("run as a non-root user with a non-root primary group")
+        path = instance_path(args.instance)
+        if args.private_config:
+            suffix, selected, ports, storage = private_config(path)
+        else:
+            ports, storage = WEB_PORTS, {}
+            suffix = args.project
+            selected = tuple(dict.fromkeys(args.services)) or DEFAULT_SERVICES
+        if not PROJECT.fullmatch(suffix):
+            raise ValueError("project must be a lowercase alphanumeric name with optional hyphens")
+        # Compose renders all service definitions even for a single-service operation.
+        # Keep credential inspection out of status and stop so recovery remains available.
+        credentials = {}
+        mounts = {}
+        if args.action in ("validate", "plan", "apply"):
+            mounts = storage_paths(path, selected, storage)
+            credentials = validate_inputs(path, selected)
+        project = "homelab-" + suffix
+        argv = ["docker", "compose", "--env-file", "/dev/null",
+                "-f", str(ROOT / "compose.yaml"), "-p", project]
+        if any(service in ("qbittorrent", "libretv") for service in selected):
+            argv += ["--profile", "optional"]
+        for profile in ("immich", "vaultwarden", "gateway"):
+            if profile in selected:
+                argv += ["--profile", profile]
+        targets = tuple(
+            target
+            for service in selected
+            for target in (IMMICH_SERVICES if service == "immich" else (service,))
+        )
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("COMPOSE_", "HOMELAB_"))}
+        env.update(mounts)
+        env.update({"HOMELAB_" + name.upper() + "_PORT": str(port) for name, port in ports.items()})
+        env.update(HOMELAB_INSTANCE_DIR=str(path), HOMELAB_UID=str(os.getuid()),
+                   HOMELAB_GID=str(os.getgid()))
+        if args.action in ("plan", "apply"):
+            rc, snapshot, resources = effective_plan.render(argv, env, path, targets, mounts.values())
+            if rc:
+                return rc
+            if args.action == "apply":
+                return apply_selection(argv, env, project, path, snapshot, resources, credentials)
+            with apply_history.state(path) as state:
+                record = apply_history.load(state, project)
+            effective_plan.show(project, snapshot, record)
+            return 0
+        if args.action in ("status", "stop") and not verify_project(env, project, path):
+            print("No deployment found for project:", project)
+            return 0
+        return subprocess.run(
+            [*argv, *RUN[args.action], *(() if args.action == "validate" else targets)], env=env,
+        ).returncode
+    except KeyboardInterrupt:
+        print("homelab: interrupted; use plan to check for an incomplete apply", file=sys.stderr)
+        return 130
+    except (OSError, ValueError) as exc:
+        message = ("cannot access required instance files; check setup for the selected services"
+                   if args.action in ("plan", "apply") and isinstance(exc, OSError) else str(exc))
+        print(f"homelab: {message}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,213 @@
+services:
+  homepage:
+    image: ghcr.io/gethomepage/homepage:v2.7.0@sha256:19c5c09184458a41b7b5915e71463a39f36cd33540f41bdbed008791b8182d5f
+    environment:
+      HOSTNAME: 0.0.0.0
+      LOG_TARGETS: stdout
+      HOMEPAGE_VAR_COPYPARTY_URL: "http://127.0.0.1:${HOMELAB_COPYPARTY_PORT:-8200}/"
+      HOMEPAGE_ALLOWED_HOSTS: "127.0.0.1:${HOMELAB_HOMEPAGE_PORT:-3000}"
+    ports:
+      - "127.0.0.1:${HOMELAB_HOMEPAGE_PORT:-3000}:3000"
+    volumes:
+      - type: bind
+        source: ./components/homepage/config
+        target: /app/config
+        read_only: true
+        bind:
+          create_host_path: false
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+  copyparty:
+    image: docker.io/copyparty/ac:1.20.26@sha256:b2054d65e05daa8982ca17c26b12b74315c0ce586a03ff9018a59c80731b9e19
+    entrypoint: ["/bin/ash", "/tmpl/start.sh"]
+    user: "${HOMELAB_UID:?Use the homelab CLI}:${HOMELAB_GID:?Use the homelab CLI}"
+    ports:
+      - "127.0.0.1:${HOMELAB_COPYPARTY_PORT:-8200}:3923"
+    environment:
+      XDG_CONFIG_HOME: /cfg
+    volumes:
+      - type: bind
+        source: ./components/copyparty/start.sh
+        target: /tmpl/start.sh
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOMELAB_INSTANCE_DIR:?Use the homelab CLI}/copyparty-password
+        target: /run/copyparty-password
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOMELAB_FILES_DIR:-${HOMELAB_INSTANCE_DIR:?Use the homelab CLI}/files}
+        target: /w
+        bind:
+          create_host_path: false
+    tmpfs:
+      - "/tmp:uid=${HOMELAB_UID},gid=${HOMELAB_GID},mode=0700"
+      - "/cfg:uid=${HOMELAB_UID},gid=${HOMELAB_GID},mode=0700"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+  qbittorrent:
+    profiles: [optional]
+    image: docker.io/linuxserver/qbittorrent:v5.3.0-ls484@sha256:e887804fa9de4c60f5f0fb1f3a7e4febe40a8f69fe736f70c4e8589b1f868dab
+    environment:
+      PUID: "${HOMELAB_UID:?Use the homelab CLI}"
+      PGID: "${HOMELAB_GID:?Use the homelab CLI}"
+      TZ: UTC
+      WEBUI_PORT: "8080"
+    ports:
+      - "127.0.0.1:${HOMELAB_QBITTORRENT_PORT:-8080}:8080"
+    volumes:
+      - type: bind
+        source: ${HOMELAB_QBITTORRENT_CONFIG_DIR:-${HOMELAB_INSTANCE_DIR:?Use the homelab CLI}/qbittorrent-config}
+        target: /config
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOMELAB_DOWNLOADS_DIR:-${HOMELAB_INSTANCE_DIR:?Use the homelab CLI}/downloads}
+        target: /downloads
+        bind:
+          create_host_path: false
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+  libretv:
+    profiles: [optional]
+    image: ghcr.io/librespark/libretv:2.21.0@sha256:009fbfba569032ea38efc07b5f7ec51724e0e14a4b7a27a2848774e2323992ca
+    environment:
+      PASSWORD: ${HOMELAB_LIBRETV_PASSWORD:-}
+      DEFAULT_SOURCES: "[]"
+    ports:
+      - "127.0.0.1:${HOMELAB_LIBRETV_PORT:-8899}:8080"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+  vaultwarden:
+    profiles: [vaultwarden]
+    image: vaultwarden/server:1.37.5@sha256:4fe17f415f90087377d37c755e0ea3cf189dcc6794e49cdd2a9adbb4937d9e1f
+    user: "${HOMELAB_UID}:${HOMELAB_GID}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - "/tmp:uid=${HOMELAB_UID},gid=${HOMELAB_GID},mode=0700"
+    volumes:
+      - type: bind
+        source: ${HOMELAB_INSTANCE_DIR:?Use the homelab CLI}/vaultwarden
+        target: /data
+        bind:
+          create_host_path: false
+    environment:
+      DOMAIN: https://localhost:${HOMELAB_GATEWAY_PORT:-8443}
+      ROCKET_PORT: "8080"
+      UMASK: "0077"
+      IP_HEADER: X-Real-IP
+      SIGNUPS_ALLOWED: "false"
+      INVITATIONS_ALLOWED: "false"
+      DISABLE_ICON_DOWNLOAD: "true"
+      PUSH_ENABLED: "false"
+      LOG_LEVEL: warn
+    networks: [vault]
+    restart: unless-stopped
+  gateway:
+    profiles: [gateway]
+    image: caddy:2.11.7-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5
+    user: "${HOMELAB_UID}:${HOMELAB_GID}"
+    ports:
+      - "127.0.0.1:${HOMELAB_GATEWAY_PORT:-8443}:8443"
+    volumes:
+      - type: bind
+        source: ./components/gateway/Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOMELAB_INSTANCE_DIR:?Use the homelab CLI}/tls/server.crt
+        target: /etc/caddy/server.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOMELAB_INSTANCE_DIR:?Use the homelab CLI}/tls/server.key
+        target: /etc/caddy/server.key
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [default, vault]
+    read_only: true
+    tmpfs:
+      - "/tmp:uid=${HOMELAB_UID},gid=${HOMELAB_GID},mode=0700"
+      - "/config:uid=${HOMELAB_UID},gid=${HOMELAB_GID},mode=0700"
+      - "/data:uid=${HOMELAB_UID},gid=${HOMELAB_GID},mode=0700"
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+  immich:
+    profiles: [immich]
+    image: ghcr.io/immich-app/immich-server:v3.3.3@sha256:bae7664ff3aa4c2c1fcbdcdd86b40b105643c5f861f3e6a770fc760089f25862
+    environment:
+      DB_HOSTNAME: immich-database
+      DB_USERNAME: immich
+      DB_DATABASE_NAME: immich
+      DB_PASSWORD: ${HOMELAB_IMMICH_DB_PASSWORD:-}
+      REDIS_HOSTNAME: immich-redis
+      TZ: UTC
+    ports:
+      - "127.0.0.1:${HOMELAB_IMMICH_PORT:-2283}:2283"
+    volumes:
+      - immich-media:/data
+    networks: [immich]
+    depends_on:
+      immich-database:
+        condition: service_healthy
+      immich-redis:
+        condition: service_healthy
+      immich-machine-learning:
+        condition: service_healthy
+    restart: unless-stopped
+  immich-machine-learning:
+    profiles: [immich]
+    image: ghcr.io/immich-app/immich-machine-learning:v3.3.3@sha256:73915f07e1f4289ba45b174c58443db74cef47ddf502613f475fc5e52458ea42
+    volumes:
+      - immich-model-cache:/cache
+    networks: [immich]
+    restart: unless-stopped
+  immich-redis:
+    profiles: [immich]
+    image: docker.io/valkey/valkey:9@sha256:70739f85ad2ee01a726a965584a0f94895f01b0c60b3cc8b0aeef11eaa6888cf
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
+    volumes:
+      - immich-redis:/data
+    networks: [immich]
+    restart: unless-stopped
+  immich-database:
+    profiles: [immich]
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23
+    environment:
+      POSTGRES_PASSWORD: ${HOMELAB_IMMICH_DB_PASSWORD:-}
+      POSTGRES_USER: immich
+      POSTGRES_DB: immich
+      POSTGRES_INITDB_ARGS: --data-checksums
+    volumes:
+      - immich-database:/var/lib/postgresql/data
+    shm_size: 128mb
+    networks: [immich]
+    restart: unless-stopped
+
+networks:
+  default:
+  vault:
+    internal: true
+  immich:
+
+volumes:
+  immich-media:
+  immich-model-cache:
+  immich-redis:
+  immich-database:

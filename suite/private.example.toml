@@ -1,0 +1,22 @@
+# Copy to a private instance outside Git as private.toml (0600).
+# Generate the Copyparty password separately. Never store secrets here.
+project = "demo"
+services = ["homepage", "copyparty"]
+
+# Optional host ports. All published web interfaces stay on loopback.
+[ports]
+homepage = 13000
+copyparty = 18200
+# Add the matching service to services before enabling its port.
+# qbittorrent = 18080
+# libretv = 18899
+# immich = 12283
+# For a separate project with services = ["vaultwarden", "gateway"]:
+# gateway = 18443
+
+# Optional names under storage/<role>/ in the instance. Prepare directories
+# first. Omit the table to keep the original default instance paths.
+[storage]
+# files = "shared"
+# downloads = "incoming"
+# qbittorrent_config = "client"

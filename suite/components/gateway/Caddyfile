@@ -1,0 +1,19 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+https://localhost:8443 {
+	tls /etc/caddy/server.crt /etc/caddy/server.key
+	@admin path /admin /admin/*
+	handle @admin {
+		respond 404
+	}
+	handle {
+		reverse_proxy vaultwarden:8080 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+}
