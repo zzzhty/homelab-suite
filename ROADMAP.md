@@ -8,7 +8,9 @@ The [SMB share](suite/README.md#smb-file-sharing) and
 are opt-in and publish only on loopback. The three
 [container CI jobs](.github/workflows/homelab-starter.yml) exercise startup,
 repeat apply, storage refusal, SMB access controls, vault discovery and the
-synthetic Immich restore.
+synthetic Immich restore. [Credential sync](suite/README.md#credential-sync)
+checks and updates the supported app logins. Database rotation and vault
+account recovery remain separate operations.
 
 ## Verification and release
 
@@ -40,7 +42,6 @@ recovery path. Verify real private-network clients separately before deployment.
 | Homepage and LibreTV | Derive links from selected endpoints and allow instance-owned source lists | Custom ports resolve correctly. No real URLs or credentials appear in public fixtures or plan output. |
 | Copyparty | Explicit account and share permissions | A restricted account cannot read another share, credential files or database dumps. |
 | qBittorrent | Optional watch directory and explicit peer bindings | Web UI stays private. Verify both TCP and UDP, including the disabled default. |
-| Credentials | Document credential sources and controlled rotation per application | Test rotation failure and recovery without exposing secrets. Keep database password changes separate from account resets. |
 
 ## Before supporting production upgrades
 

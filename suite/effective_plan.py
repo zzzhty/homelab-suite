@@ -106,7 +106,8 @@ def render(argv, env, instance, targets, storage_dirs):
         networks = {model["networks"][key]["name"]: key for key in network_keys}
         if len(networks) != len(network_keys) or any(not VOLUME.fullmatch(name) for name in networks):
             raise ValueError("invalid network name")
-        resources = {"volumes": {name: keys[name] for name in named_volumes(snapshot)}, "networks": networks,
+        resources = {"images": {name: model["services"][name]["image"] for name in targets},
+                     "volumes": {name: keys[name] for name in named_volumes(snapshot)}, "networks": networks,
                      "configured_networks": {v["name"] for v in model["networks"].values()}}
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         raise ValueError("unexpected Docker Compose model; check your Docker Compose version") from None

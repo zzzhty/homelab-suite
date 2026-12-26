@@ -60,6 +60,20 @@ fixture = capture.with_name('inventory.json')
 inventory = json.loads(fixture.read_text()) if fixture.exists() else {}
 volumes = inventory.get('volumes', {})
 rows = {kind: inventory.get(kind + 's', {}) for kind in ('volume', 'container', 'network')}
+if args[:2] == ['context', 'inspect']:
+    print(os.environ.get('TEST_ENDPOINT', 'unix:///var/run/docker.sock'))
+    sys.exit(0)
+if args[0] == 'exec':
+    assert args[1:4] == ['-i', 'c' * 64, 'smbclient']
+    assert 'Z' * 32 not in str(args) and 'Z' * 32 not in str(os.environ)
+    assert 'Z' * 32 in sys.stdin.read()
+    if inventory.get('edit_during_check'):
+        (Path(os.environ['HOMELAB_INSTANCE_DIR']) / 'smb-password').write_text('N' * 32)
+    if inventory.get('smb_rejected'):
+        print('session setup failed: NT_STATUS_LOGON_FAILURE')
+        sys.exit(1)
+    print('Current directory is the test share')
+    sys.exit(0)
 if args[0] != 'compose':
     kind, action = args[:2]
     if action == 'ls':
@@ -123,6 +137,10 @@ if up and 'immich' in args and not os.environ.get('SKIP_CREATE_VOLUMES'):
     fixture.write_text(json.dumps(dict(inventory, volumes=volumes)))
 if up:
     hold_write('up')
+if up and 'smb' in args and not os.environ.get('UP_RC') and inventory.get("smb_rejected"):
+    if not os.environ.get("KEEP_MISMATCH"):
+        inventory["smb_rejected"] = False
+        fixture.write_text(json.dumps(inventory))
 if up and os.environ.get('UP_RC'):
     print(os.environ['HOMELAB_INSTANCE_DIR'], 'raw-up-sentinel', file=sys.stderr)
 sys.exit(int(os.environ['CONFIG_RC']) if 'config' in args else int(os.environ.get('UP_RC', '0')))
@@ -167,6 +185,131 @@ sys.exit(int(os.environ['CONFIG_RC']) if 'config' in args else int(os.environ.ge
 
     def live_containers(self, *rows, **resources):
         self.inventory.write_text(json.dumps(dict(resources, containers={row["id"]: row for row in rows})))
+
+    def test_credentials_only_target_configured_logins_with_private_inputs(self):
+        config = self.instance / "private.toml"
+        config.touch(mode=0o600)
+        config.write_text('project="trial"\nservices=["copyparty","libretv","immich"]\n')
+        for args, reason in ((("--sync",), "libretv-password"),
+                             (("smb",), "not selected"),
+                             (("immich",), "application login")):
+            with self.subTest(args=args):
+                result, calls = self.run_cli("credentials", *args, private=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(reason, result.stderr)
+                self.assertNotIn(str(self.instance), result.stderr)
+                self.assertFalse(calls)
+        for service in ("vaultwarden", "gateway", "immich", "homepage"):
+            result, calls = self.run_cli("credentials", "--sync", service)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(calls)
+        result, calls = self.run_cli("apply", "--sync")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(calls)
+
+    def test_credentials_never_claim_a_project_or_clear_pending_apply(self):
+        for option in ("--check", "--sync"):
+            result, calls = self.run_cli("credentials", option, "copyparty")
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("successful apply", result.stderr)
+            self.assert_read_only(calls)
+            self.assertFalse(self.owner.exists())
+            self.assertFalse((self.instance / ".homelab").exists())
+        self.env["UP_RC"] = "5"
+        self.assertNotEqual(self.run_cli("apply", "copyparty")[0].returncode, 0)
+        result, calls = self.run_cli("credentials", "--sync", "copyparty")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("incomplete apply", result.stderr)
+        self.assert_read_only(calls)
+        history = json.loads((self.instance / ".homelab/homelab-trial.json").read_text())
+        self.assertIn("copyparty", history["pending"])
+
+    def smb_deployment(self):
+        self.password.rename(self.instance / "smb-password")
+        (self.instance / "smb-share").mkdir(mode=0o700)
+        result, _ = self.run_cli("apply", "smb")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        image = next(line.split()[1] for line in (ROOT / "compose.yaml").read_text().splitlines()
+                     if "image: ghcr.io/servercontainers/samba:" in line)
+        return dict(id="c" * 64, service="smb", project="homelab-trial", oneoff="False", running=True,
+                    image=image, ports={"445/tcp": [{"HostIp": "127.0.0.1", "HostPort": "1445"}]},
+                    mounts=[dict(Type="bind", Source=str(path), Destination=target, RW=rw)
+                            for path, target, rw in ((ROOT / "components/smb", "/etc/samba", False),
+                                                     (self.instance / "smb-password", "/run/smb-password", False),
+                                                     (self.instance / "smb-share", "/shares", True))])
+
+    def test_credentials_refuse_foreign_or_stopped_container_before_login(self):
+        live = self.smb_deployment()
+        for change in ({"running": False}, {"image": "foreign"}, {"mounts": live["mounts"][::2]},
+                       {"ports": {"445/tcp": [{"HostIp": "0.0.0.0", "HostPort": "1445"}]}},
+                       {"ports": {"445/tcp": [{"HostIp": "127.0.0.1", "HostPort": "19000"}]}}):
+            self.live_containers(live | change)
+            result, calls = self.run_cli("credentials", "--sync", "smb")
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertFalse(any(c[0] == "exec" or "up" in c for c in calls))
+        self.live_containers(live)
+        self.env["TEST_ENDPOINT"] = "ssh://remote"
+        result, calls = self.run_cli("credentials", "--sync", "smb")
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(any(c[0] in ("exec", "container", "volume", "network") for c in calls))
+
+    def test_credentials_report_login_drift_without_writes_or_password_output(self):
+        live = self.smb_deployment()
+        for rejected, option in ((False, ()), (True, ("--check",)), (False, ("--sync",))):
+            self.live_containers(live, smb_rejected=rejected)
+            result, calls = self.run_cli("credentials", *option, "smb")
+            self.assertEqual(result.returncode, int(rejected), result.stderr)
+            self.assertIn("smb: " + ("mismatch" if rejected else "matched"), result.stdout)
+            self.assertNotIn("Z" * 32, result.stdout + result.stderr + str(calls))
+            self.assertFalse(any("up" in c or "create" in c for c in calls))
+
+    def test_credentials_sync_only_recreates_mismatched_service_then_verifies(self):
+        live = self.smb_deployment()
+        self.live_containers(live, smb_rejected=True)
+        result, calls = self.run_cli("credentials", "--sync", "smb")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        up, = [c for c in calls if "up" in c]
+        self.assertIn("--force-recreate", up)
+        self.assertIn("--no-deps", up)
+        self.assertEqual(up[-1], "smb")
+        self.assertIn("smb: matched", result.stdout)
+        history = (self.instance / ".homelab/homelab-trial.json").read_text()
+        self.assertIsNone(json.loads(history)["pending"])
+        self.assertNotIn("Z" * 32, result.stdout + result.stderr + history + str(calls))
+
+    def test_credential_change_while_checking_cancels_sync(self):
+        self.live_containers(self.smb_deployment(), smb_rejected=True, edit_during_check=True)
+        result, calls = self.run_cli("credentials", "--sync", "smb")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("changed", result.stderr)
+        self.assertFalse(any("up" in c for c in calls))
+        self.assertNotIn("N" * 32, result.stdout + result.stderr)
+
+    def test_post_sync_mismatch_preserves_pending_and_can_be_recovered(self):
+        live = self.smb_deployment()
+        self.live_containers(live, smb_rejected=True)
+        self.env["KEEP_MISMATCH"] = "1"
+        result, _ = self.run_cli("credentials", "--sync", "smb")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("after", result.stderr)
+        history = json.loads((self.instance / ".homelab/homelab-trial.json").read_text())
+        self.assertIn("smb", history["pending"])
+        self.assertIn("smb", history["successful"])
+        del self.env["KEEP_MISMATCH"]
+        self.assertEqual(self.run_cli("apply", "smb")[0].returncode, 0)
+        self.assertEqual(self.run_cli("credentials", "--check", "smb")[0].returncode, 0)
+
+    def test_sync_failures_are_not_reported_as_password_drift(self):
+        live = self.smb_deployment()
+        self.live_containers(live, smb_rejected=True)
+        self.env["UP_RC"] = "1"
+        result, _ = self.run_cli("credentials", "--sync", "smb")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("incomplete apply", result.stderr)
+        for hidden in ("raw-up-sentinel", "Z" * 32, str(self.instance)):
+            self.assertNotIn(hidden, result.stderr + result.stdout)
+        history = json.loads((self.instance / ".homelab/homelab-trial.json").read_text())
+        self.assertIn("smb", history["pending"])
 
     def test_private_selection_uses_existing_ownership_and_recovery_paths(self):
         config = self.instance / "private.toml"
@@ -271,6 +414,9 @@ os.execv(os.environ["REAL_DOCKER"], ["docker", *sys.argv[1:-1], "--format", "jso
         self.assertEqual(home["HOMEPAGE_ALLOWED_HOSTS"], "127.0.0.1:13000")
         self.assertEqual(home["HOMEPAGE_VAR_COPYPARTY_URL"], "http://127.0.0.1:18200/")
         self.assertEqual(apps["vaultwarden"]["environment"]["DOMAIN"], "https://localhost:18443")
+        qb = apps["qbittorrent"]
+        self.assertEqual(qb["ports"][0]["target"], ports["qbittorrent"])
+        self.assertEqual(qb["environment"]["WEBUI_PORT"], str(ports["qbittorrent"]))
         smb = apps["smb"]
         self.assertEqual(set(smb["networks"]), {"smb"})
         self.assertEqual([v["target"] for v in smb["volumes"] if not v.get("read_only")], ["/shares"])

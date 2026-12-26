@@ -76,16 +76,48 @@ def check_original_project(docker, instance, project, owned):
         raise ValueError("Docker ownership inventory changed; verify the original project before retrying")
 
 
-def apply_selection(argv, env, project, instance, snapshot, resources, credentials):
+def manage_selection(argv, env, project, instance, snapshot, resources, credentials, *, login=None):
     docker = partial(docker_output, env)
     with apply_history.state(instance, update=True) as state:
         if apply_history.has_other_project(state, project):
             raise ValueError("this instance has local history for another project; restore the original project suffix")
         record = apply_history.load(state, project)
+        if login is not None:
+            import credential_sync
+            credential_sync.require_baseline(record, snapshot)
+            if not docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}").startswith("unix://"):
+                raise ValueError("credentials require a local Docker engine on a Unix socket")
         apply_guard.check_requested(snapshot, record)
         owned = verify_project(env, project, instance)
         check_original_project(docker, instance, project, owned)
-        found = apply_guard.preflight(docker, project, instance, snapshot, resources, record, owned)
+        found, containers = apply_guard.preflight(docker, project, instance, snapshot, resources, record, owned)
+        if login is not None:
+            def inspect_logins(selection):
+                inspect_owner(env, project, instance)
+                _, live = apply_guard.preflight(docker, project, instance, selection, resources, record, owned)
+                return credential_sync.endpoints(selection, resources["images"], live)
+
+            targets = credential_sync.endpoints(snapshot, resources["images"], containers)
+            desired = credentials
+            changed = credential_sync.check(targets, desired, env)
+            if not login.sync or not changed:
+                return int(bool(changed))
+            current = None
+            if "qbittorrent" in changed:
+                current = credential_sync.current_admin(login.qbittorrent_current_stdin)
+            # Login probes and the password prompt leave time for other operators to edit the instance.
+            if inspect_logins(snapshot) != targets:
+                raise ValueError("application containers changed; check again before syncing")
+            if credential_sync.passwords(instance, desired) != desired:
+                raise ValueError("target passwords changed during verification; check again before syncing")
+            if current is not None:
+                credential_sync.change_qb_password(targets["qbittorrent"][1], current, desired["qbittorrent"])
+                print("qbittorrent: matched after update", flush=True)
+                changed.remove("qbittorrent")
+            if not changed:
+                return 0
+            snapshot = {name: snapshot[name] for name in changed}
+            credentials = {"HOMELAB_LIBRETV_PASSWORD": desired["libretv"]} if "libretv" in changed else {}
         generations = record["volumes"] | found
         pending = {**record, "pending": snapshot, "volumes": generations, "claim_pending": False}
         # Docker writers retain the lock if the launcher exits before they do.
@@ -98,12 +130,14 @@ def apply_selection(argv, env, project, instance, snapshot, resources, credentia
             inspect_owner(env, project, instance)
         # Persist the verified claim before Compose can create any project resources.
         apply_history.save(state, project, pending)
-        if record["successful"]:
+        if record["successful"] and login is None:
             print("Comparison with the last successful local apply:")
             print("\n".join(effective_plan.compare(snapshot, record["successful"])))
         print("Applying selected services:", ", ".join(snapshot), flush=True)
         command = ("up", "-d") if "immich" in snapshot else RUN["apply"]
-        if "immich" in snapshot or "smb" in snapshot or {"vaultwarden", "gateway"} <= snapshot.keys():
+        if login is not None:
+            command = (*command, "--force-recreate", "--pull", "never")
+        if login is not None or {"immich", "smb"} & snapshot.keys() or {"vaultwarden", "gateway"} <= snapshot.keys():
             command = (*command, "--wait", "--wait-timeout", "180")
         try:
             result = subprocess.run([*argv, *command, *snapshot], env=env | credentials, pass_fds=lock_fds,
@@ -120,12 +154,19 @@ def apply_selection(argv, env, project, instance, snapshot, resources, credentia
             print(f"homelab: incomplete apply; local baseline not updated: {exc}", file=sys.stderr)
             return result.returncode or 1
         if result.returncode == 0:
+            if login is not None:
+                try:
+                    targets = inspect_logins(snapshot)
+                    if credential_sync.check(targets, desired, env, after_restart=True):
+                        raise ValueError("login mismatch after sync")
+                except ValueError as exc:
+                    raise ValueError(f"{exc}; verify credentials and recover the pending apply") from None
             apply_history.save(state, project, {**pending, "successful": record["successful"] | snapshot,
                                                "volumes": generations | found, "pending": None})
             return 0
         print("homelab: Docker Compose failed; incomplete apply, local baseline not updated. "
               "Use status and check application logs privately.", file=sys.stderr)
-        return result.returncode
+        return 2 if login is not None else result.returncode
 
 
 class ManagementParser(argparse.ArgumentParser):
@@ -145,22 +186,36 @@ def main():
         except (OSError, ValueError) as exc:
             print(f"homelab: {exc}", file=sys.stderr)
             return 1
-    parser = ManagementParser(description=__doc__, epilog=(
+    parser = ManagementParser(description=__doc__, allow_abbrev=False, epilog=(
         "New here? Run homelab onboard for guided setup or homelab template to print "
         "a private.toml example. Use either command with --help for options."))
-    parser.add_argument("action", choices=("validate", "plan", "apply", "status", "stop"))
+    parser.add_argument("action", choices=("validate", "plan", "apply", "status", "stop", "credentials"))
     parser.add_argument("--instance", required=True)
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--private-config", action="store_true",
                            help="Read project and services from the instance's private.toml")
     selection.add_argument("--project", help="Instance suffix; prefixed with homelab-")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Check selected application logins (credentials default)")
+    mode.add_argument("--sync", action="store_true", help="Reconcile mismatched logins with instance password files")
+    parser.add_argument("--qbittorrent-current-stdin", action="store_true",
+                        help="Read the current qBittorrent admin password from stdin for credentials --sync")
     parser.add_argument("services", nargs="*", metavar="SERVICE",
                         help="With --project, select from " + ", ".join(SERVICES) +
-                             " (default: " + ", ".join(DEFAULT_SERVICES) + ")")
+                             " (default: " + ", ".join(DEFAULT_SERVICES) + "). "
+                             "With credentials --private-config, optionally limit the configured logins.")
+    if sys.argv[1:2] == ["credentials"]:
+        import credential_sync
+        parser.description = "Check running application logins. Only --sync authorizes changes."
+        parser.epilog = ("Supported logins: " + ", ".join(credential_sync.LOGINS) +
+                         ". Exit codes: 0 matched, 1 mismatch, 2 refused or unconfirmed.")
     args = parser.parse_intermixed_args()
     if any(service not in SERVICES for service in args.services):
         parser.error("unknown service; choose from " + ", ".join(SERVICES), safe=True)
-    if args.private_config and args.services:
+    logins = args.action == "credentials"
+    if not logins and (args.check or args.sync or args.qbittorrent_current_stdin):
+        parser.error("login options require the credentials command", safe=True)
+    if args.private_config and args.services and not logins:
         parser.error("choose services in private.toml or use --project with explicit services", safe=True)
     try:
         if os.getuid() == 0 or os.getgid() == 0:
@@ -178,7 +233,14 @@ def main():
         # Keep credential inspection out of status and stop so recovery remains available.
         credentials = {}
         mounts = {}
-        if args.action in ("validate", "plan", "apply"):
+        if logins:
+            import credential_sync
+            selected = credential_sync.targets(selected, args.services)
+            if args.qbittorrent_current_stdin and (not args.sync or "qbittorrent" not in selected):
+                raise ValueError("--qbittorrent-current-stdin requires --sync and a selected qBittorrent login")
+            credentials = credential_sync.passwords(path, selected)
+            mounts = storage_paths(path, selected, storage)
+        elif args.action in ("validate", "plan", "apply"):
             mounts = storage_paths(path, selected, storage)
             credentials = validate_inputs(path, selected)
         project = "homelab-" + suffix
@@ -200,12 +262,13 @@ def main():
         env.update({"HOMELAB_" + name.upper() + "_PORT": str(port) for name, port in ports.items()})
         env.update(HOMELAB_INSTANCE_DIR=str(path), HOMELAB_UID=str(os.getuid()),
                    HOMELAB_GID=str(os.getgid()))
-        if args.action in ("plan", "apply"):
+        if args.action in ("plan", "apply", "credentials"):
             rc, snapshot, resources = effective_plan.render(argv, env, path, targets, mounts.values())
             if rc:
-                return rc
-            if args.action == "apply":
-                return apply_selection(argv, env, project, path, snapshot, resources, credentials)
+                return 2 if logins else rc
+            if args.action != "plan":
+                return manage_selection(argv, env, project, path, snapshot, resources, credentials,
+                                        login=args if logins else None)
             with apply_history.state(path) as state:
                 record = apply_history.load(state, project)
             effective_plan.show(project, snapshot, record)
@@ -221,9 +284,9 @@ def main():
         return 130
     except (OSError, ValueError) as exc:
         message = ("cannot access required instance files; check setup for the selected services"
-                   if args.action in ("plan", "apply") and isinstance(exc, OSError) else str(exc))
+                   if args.action in ("plan", "apply", "credentials") and isinstance(exc, OSError) else str(exc))
         print(f"homelab: {message}", file=sys.stderr)
-        return 1
+        return 2 if logins else 1
 
 
 if __name__ == "__main__":

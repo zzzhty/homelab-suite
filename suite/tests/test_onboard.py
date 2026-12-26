@@ -61,6 +61,10 @@ class SetupTests(unittest.TestCase):
         for item in (root, *root.rglob("*")):
             self.assertEqual(stat.S_IMODE(item.stat().st_mode), 0o700 if item.is_dir() else 0o600)
         self.assertNotIn((root / "copyparty-password").read_text().strip(), result)
+        desired = (root / "qbittorrent-password").read_text().strip()
+        self.assertRegex(desired, r"^[a-zA-Z0-9]{24,64}$")
+        self.assertNotIn(desired, result + (root / "private.toml").read_text())
+        self.assertIn("credentials --sync", result)
 
     def test_cancel_eof_invalid_and_nonempty_destinations(self):
         args = ("--instance", self.instance)

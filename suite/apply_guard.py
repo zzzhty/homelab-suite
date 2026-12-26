@@ -9,6 +9,8 @@ from effective_plan import HIDDEN_BINDS, ROOT, SERVICE_NAMES, VOLUME, mount_text
 PROJECT_LABEL = "com.docker.compose.project"
 CONTAINER_FORMAT = ('{"id":{{json .Id}},"project":{{json (index .Config.Labels "com.docker.compose.project")}},'
                     '"service":{{json (index .Config.Labels "com.docker.compose.service")}},'
+                    '"running":{{json .State.Running}},"image":{{json .Config.Image}},'
+                    '"ports":{{json .NetworkSettings.Ports}},'
                     '"oneoff":{{json (index .Config.Labels "com.docker.compose.oneoff")}},"mounts":{{json .Mounts}}}')
 VOLUME_FORMAT = ('{"name":{{json .Name}},"driver":{{json .Driver}},"created":{{json .CreatedAt}},'
                  '"project":{{json (index .Labels "com.docker.compose.project")}},'
@@ -133,7 +135,7 @@ def preflight(docker, project, instance, snapshot, resources, record, owned):
         raise ValueError("local history exists but the ownership marker is missing; verify the original Docker engine")
     selected = set(snapshot)
     project_filter = f"label={PROJECT_LABEL}={project}"
-    container_services = set()
+    containers = {}
     network_names = volume_names = set()
     if owned and not record["successful"] and record["pending"] is None:
         raise ValueError("ownership marker exists without local apply history; preserve the project for recovery")
@@ -150,15 +152,15 @@ def preflight(docker, project, instance, snapshot, resources, record, owned):
                 if record["pending"] is not None and not record["successful"]:
                     raise ValueError("unexpected container in a partially applied project; verify it before retrying")
                 continue
-            if row.get("oneoff") not in ("False", "false") or service in container_services or "mounts" not in row:
+            if row.get("oneoff") not in ("False", "false") or service in containers or "mounts" not in row:
                 raise ValueError(f"ambiguous Docker inventory for {service}; verify existing containers before retrying")
-            container_services.add(service)
+            containers[service] = row
             check_live_mounts(service, row["mounts"], snapshot[service]["mounts"], instance)
         if not record["successful"]:
             network_names = names(docker("network", "ls", "--format", "{{.Name}}", "--filter", project_filter))
         if not record["successful"] or resources["volumes"]:
             volume_names = names(docker("volume", "ls", "--quiet", "--filter", project_filter))
-    if claim_pending and (container_services or network_names or volume_names):
+    if claim_pending and (containers or network_names or volume_names):
         raise ValueError("unexpected Compose resources before ownership was confirmed; verify the original project")
     if not record["successful"] and (network_names - resources["configured_networks"]
                                       or volume_names - resources["volumes"].keys()):
@@ -174,9 +176,9 @@ def preflight(docker, project, instance, snapshot, resources, record, owned):
             if mount["type"] != "volume":
                 continue
             name = mount["source"]
-            if service in container_services and name not in present:
+            if service in containers and name not in present:
                 raise ValueError(f"Docker inventory is incomplete for {service} volume {name}")
-            if (name in present and name not in record["volumes"] and service not in container_services
+            if (name in present and name not in record["volumes"] and service not in containers
                     and record["pending"] is None):
                 raise ValueError(f"persistent volume {name} has no verified baseline or container; preserve it for recovery")
-    return present
+    return present, containers

@@ -94,9 +94,9 @@ services:
       PUID: "${HOMELAB_UID:?Use the homelab CLI}"
       PGID: "${HOMELAB_GID:?Use the homelab CLI}"
       TZ: UTC
-      WEBUI_PORT: "8080"
+      WEBUI_PORT: "${HOMELAB_QBITTORRENT_PORT:-8080}"
     ports:
-      - "127.0.0.1:${HOMELAB_QBITTORRENT_PORT:-8080}:8080"
+      - "127.0.0.1:${HOMELAB_QBITTORRENT_PORT:-8080}:${HOMELAB_QBITTORRENT_PORT:-8080}"
     volumes:
       - type: bind
         source: ${HOMELAB_QBITTORRENT_CONFIG_DIR:-${HOMELAB_INSTANCE_DIR:?Use the homelab CLI}/qbittorrent-config}

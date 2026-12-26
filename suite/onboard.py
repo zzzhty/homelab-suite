@@ -220,7 +220,9 @@ def setup(argv):
     if "immich" in services:
         print("immich-db-password is for the database, not the Immich web account.")
     if "qbittorrent" in services:
-        print("After deployment, retrieve the temporary admin password from the private qBittorrent logs.")
+        print("The generated qbittorrent-password is a target. Apply does not reset the admin login.")
+        print("After deployment, use the temporary admin password from the private qBittorrent logs with:")
+        print(f"{cli} credentials --sync --instance {destination} --private-config qbittorrent")
     if "gateway" in services:
         print(f"After deployment, open Vaultwarden at https://localhost:{ports['gateway']}/")
         print("Replace the test certificate before ongoing use. Vault registration stays disabled.")

@@ -33,10 +33,10 @@ selects a [role-specific directory](#storage). Review the summary and type
 Check port availability yourself before deploying.
 
 Setup creates only the required directories and generates separate random
-password files for Copyparty, SMB, LibreTV and the Immich database when selected.
-They stay in the instance with mode 0600 and are never printed. Copyparty
-uses the account `operator`. qBittorrent issues its own temporary credentials
-after deployment. Manage application accounts separately.
+password files for Copyparty, SMB, LibreTV, qBittorrent and the Immich database
+when selected. Files stay in the instance with mode 0600. The wizard never
+prints their contents. qBittorrent starts with its own temporary login.
+Use [credential sync](#credential-sync) to authorize its first password change.
 
 For a dedicated vault, choose `vaultwarden` in the wizard or `template`.
 Both write `services = ["vaultwarden", "gateway"]`. Keep both names if
@@ -222,8 +222,15 @@ passwords, TLS keys, arbitrary paths, environment variables or shell commands.
 The optional `[ports]` table assigns unique host ports from 1024 to 65535.
 The defaults are homepage 3000, copyparty 8200, qbittorrent 8080, libretv
 8899, immich 2283, smb 1445 and gateway 8443. Configure selected services only. All
-bindings stay on 127.0.0.1. Internal service ports are unchanged. The CLI
-does not check whether another process has claimed a port.
+bindings stay on 127.0.0.1. The qBittorrent Web UI uses the same port
+inside and outside the container for Host validation. Other internal
+service ports are unchanged. The CLI does not check for occupied ports.
+
+If you use a **custom qBittorrent port**, earlier versions used 8080 inside
+the container even with a custom host port. Finish any pending apply using
+the original version first. Review the port change with `plan`, then run
+`apply` with the same instance, project and storage before checking logins.
+Keep Host validation enabled. The default port 8080 needs no migration.
 
 Homepage's allowed host and Copyparty link follow the configured ports.
 Vaultwarden has no published backend port. To change its HTTPS origin, select
@@ -259,6 +266,104 @@ original instance path and `--project demo homepage` to check or stop just
 Homepage. The project suffix appears in Docker resource names and plan
 output; choose a non-identifying one.
 
+## Credential sync
+
+Keep one private file per login in the instance directory. The files hold the
+passwords you want the services to accept. Never put passwords in
+`private.toml`, shell arguments, shared storage or Git. Each file must be
+owned by you, mode 0600, with a single 24–64 character alphanumeric password
+and an optional final newline. Use a different random value for each service.
+
+| Service | Instance file | What `--sync` changes on a mismatch |
+| --- | --- | --- |
+| Copyparty | `copyparty-password` | Recreates the container with the new `operator` login |
+| SMB | `smb-password` | Recreates the container with the new `homelab` login for `share` |
+| LibreTV | `libretv-password` | Recreates the container with the new access password |
+| qBittorrent | `qbittorrent-password` | Changes the `admin` Web UI password through the authenticated API |
+
+The command leaves host Samba, Homepage, Vaultwarden accounts and TLS
+material alone. Immich account recovery and database rotation are separate.
+Keep the existing `immich-db-password` for an initialized database.
+
+### Check and update logins
+
+Use a trusted local Docker engine on a Unix socket and the original instance.
+The services must already be running after a successful apply. The command
+checks project ownership, history, mounts, image references and loopback
+ports. It refuses pending deployments and never starts a stopped service.
+
+```sh
+instance="$HOME/homelab-media"
+./homelab credentials --instance "$instance" --private-config --check
+```
+
+The default is `--check`. It attempts real logins without changing configuration,
+passwords or containers. A login may create a session or count toward an
+application's failed-login limit. Avoid repeated polling. Exit status 0 means
+all checked logins matched, 1 means a confirmed mismatch, and 2 means the
+operation was refused or could not be confirmed. A network failure, rate
+limit or blocked login never authorizes a password change.
+
+With `--private-config`, omit service names to check all supported logins in
+the template, or name a subset to check or update only those services.
+With `--project`, list the services explicitly if using anything beyond
+the defaults. The default pair includes only one managed login, Copyparty.
+
+To rotate a password, keep the current value in secure recovery storage.
+Replace the corresponding private file with a newly generated value using
+a private editor or password manager. Finish editing before running the
+command. The following example updates only Copyparty in the media instance.
+
+```sh
+./homelab credentials --instance "$instance" --private-config --sync copyparty
+```
+
+Sync checks the selected services before writing, skips matches and verifies
+changed logins. If the targets change during authorization, check them again
+before retrying. Recreating a service interrupts its connections. Changing a
+file on disk alone may leave the running login unchanged. Ordinary `apply`
+can pick up a new file or environment value when it creates a container,
+so keep the files current. Use `credentials` to verify the running result.
+
+### qBittorrent authorization
+
+For a new installation, retrieve the temporary `admin` password privately
+from this instance's qBittorrent startup log. For an existing installation
+use the current `admin` password. If the instance predates the generated
+`qbittorrent-password`, prepare that private target file first. For example,
+in a private instance that has no such file yet, use
+`(umask 077; set -C; openssl rand -hex 24 > "$instance/qbittorrent-password")`.
+Ordinary `apply` does not use it or reset the account.
+
+```sh
+./homelab credentials --instance "$instance" --private-config --sync qbittorrent
+```
+
+The hidden prompt appears only on a mismatch. For unattended use, pipe the
+current password from a trusted secret manager with
+`--qbittorrent-current-stdin`. Supply one line without putting it on the
+command line. The CLI never reads container logs, clears account settings
+or writes a session file. If the username has changed or access is lost,
+use qBittorrent's own recovery procedure.
+
+### Recover a failed sync
+
+Changes across services are not atomic. If qBittorrent needs an update, it
+is authorized and verified before any containers are recreated. A later
+failure can leave that change in effect. Keep both old and new passwords
+available until verification succeeds.
+
+- On an authorization error, check the account, port and service status.
+  If an API update was interrupted, run `credentials --check` before retrying.
+- A failed recreation or post-restart check leaves an incomplete apply.
+  Run `plan` and follow [apply recovery](#recover-from-an-apply-refusal-or-failure).
+  Retry the exact services listed by `Applying selected services`. With
+  custom settings, temporarily limit the template to that selection and its
+  corresponding port and storage entries. Restore the full template after
+  recovery, then check the logins again.
+- To revert a credential, restore its previous private value and sync that
+  service again. qBittorrent requires the password that currently works.
+
 ## Verify
 
 From this directory, run `python3 -B -m unittest discover -s tests`. These
@@ -268,7 +373,8 @@ The [container workflow](../.github/workflows/homelab-starter.yml) has three
 container jobs plus a redacted secret scan of the committed public tree. Run container checks only on disposable runners:
 
 - `starter`: `bash tests/smoke.sh` checks loopback access, authentication,
-  the storage guard, SMB share isolation and Vaultwarden HTTPS discovery.
+  selective credential sync, the storage guard, SMB share isolation and
+  Vaultwarden HTTPS discovery.
   The SMB test uses the client included in the pinned server image.
 - `immich`: `bash tests/immich-smoke.sh` checks startup and repeat apply.
 - `immich-restore`: `bash tests/immich-restore.sh` requires a GitHub-hosted
@@ -288,8 +394,9 @@ below are deliberately omitted from the default Homepage links.
 - **qBittorrent**: prepare private configuration and download directories, then
   explicitly select it. It exposes only the Web UI at `http://127.0.0.1:8080/`;
   incoming peer ports are not published. For initial sign-in, get the temporary
-  `admin` password from this instance's container logs and change it in the
-  application. Do not share the logs or reuse the existing deployment's config.
+  `admin` password from this instance's container logs and use it with
+  [credential sync](#qbittorrent-authorization). Do not share the logs or reuse
+  an existing deployment's config.
   See the [image documentation](https://docs.linuxserver.io/images/docker-qbittorrent/#application-setup).
 - **LibreTV**: put a newly generated password in the private instance directory.
   The app reads it from its container environment, which Docker administrators

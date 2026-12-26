@@ -36,7 +36,17 @@ instance="$HOME/homelab-media"
 
 - [Guided setup](suite/README.md#guided-setup) covers choices, cancellation and recovery.
 - [Private configuration](suite/README.md#private-configuration) describes ports and storage.
+- [Credential sync](suite/README.md#credential-sync) checks running Copyparty, LibreTV,
+  SMB and qBittorrent logins and applies password changes on request.
 - [Optional apps](suite/README.md#optional-apps) also covers qBittorrent, LibreTV and Immich.
+
+Once the instance is running, check its logins from the repository root.
+Keep each password in its own private instance file. Replace `--check` with
+`--sync` only when you intend to update mismatched logins.
+
+```sh
+./suite/homelab credentials --instance "$HOME/homelab-media" --private-config --check
+```
 
 ## Preview a disposable instance
 

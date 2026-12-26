@@ -17,7 +17,8 @@ STORAGE = {"files": ("copyparty", "files"),
 PROJECT = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 PASSWORD_FILES = {"copyparty": "copyparty-password", "libretv": "libretv-password",
-                  "immich": "immich-db-password", "smb": "smb-password"}
+                  "immich": "immich-db-password", "smb": "smb-password",
+                  "qbittorrent": "qbittorrent-password"}
 
 
 def read_private_file(path, limit):
