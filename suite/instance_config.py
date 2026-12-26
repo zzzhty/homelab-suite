@@ -6,17 +6,18 @@ import stat
 from instance_paths import private_directory
 
 DEFAULT_SERVICES = ("homepage", "copyparty")
-SERVICES = (*DEFAULT_SERVICES, "qbittorrent", "libretv", "immich", "vaultwarden", "gateway")
+SERVICES = (*DEFAULT_SERVICES, "qbittorrent", "libretv", "immich", "smb", "vaultwarden", "gateway")
 IMMICH_SERVICES = ("immich", "immich-database", "immich-redis", "immich-machine-learning")
-WEB_PORTS = {"homepage": 3000, "copyparty": 8200, "qbittorrent": 8080,
-             "libretv": 8899, "immich": 2283, "gateway": 8443}
+SERVICE_PORTS = {"homepage": 3000, "copyparty": 8200, "qbittorrent": 8080,
+                 "libretv": 8899, "immich": 2283, "smb": 1445, "gateway": 8443}
 STORAGE = {"files": ("copyparty", "files"),
+           "smb_share": ("smb", "smb-share"),
            "downloads": ("qbittorrent", "downloads"),
            "qbittorrent_config": ("qbittorrent", "qbittorrent-config")}
 PROJECT = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 PASSWORD_FILES = {"copyparty": "copyparty-password", "libretv": "libretv-password",
-                  "immich": "immich-db-password"}
+                  "immich": "immich-db-password", "smb": "smb-password"}
 
 
 def read_private_file(path, limit):
@@ -65,10 +66,10 @@ def parse_config(raw):
         raise ValueError("private.toml requires a nonempty list of unique supported services")
     ports = config.get("ports", {})
     storage = config.get("storage", {})
-    if (not isinstance(ports, dict) or ports.keys() - WEB_PORTS.keys()
+    if (not isinstance(ports, dict) or ports.keys() - SERVICE_PORTS.keys()
             or any(type(port) is not int or not 1024 <= port <= 65535 for port in ports.values())):
-        raise ValueError("ports must map supported web services to integers from 1024 to 65535")
-    effective = WEB_PORTS | ports
+        raise ValueError("ports must map supported services to integers from 1024 to 65535")
+    effective = SERVICE_PORTS | ports
     listeners = [effective[name] for name in services if name in effective]
     if len(listeners) != len(set(listeners)):
         raise ValueError("selected services have conflicting loopback ports")
@@ -114,8 +115,9 @@ def validate_inputs(instance, selected):
             if (not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_uid != os.getuid()
                     or (name == "server.key" and info.st_mode & 0o077)):
                 raise ValueError(f"provide a regular, owned {name} and keep the key private")
-    if "copyparty" in selected:
-        read_password(instance / PASSWORD_FILES["copyparty"])
+    for service in ("copyparty", "smb"):
+        if service in selected:
+            read_password(instance / PASSWORD_FILES[service])
     return {
         setting: read_password(instance / PASSWORD_FILES[service])
         for service, setting in (

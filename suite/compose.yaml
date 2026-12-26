@@ -51,6 +51,42 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
+  smb:
+    profiles: [smb]
+    image: ghcr.io/servercontainers/samba:smbd-only-a3.25.1-s4.23.15-r0@sha256:7cd928672b082107f7a7269c25ddb9db60b64abfef692adcea849e3b4b874411
+    entrypoint: ["/bin/sh", "/etc/samba/start.sh"]
+    command: ["${HOMELAB_UID:?Use the homelab CLI}", "${HOMELAB_GID:?Use the homelab CLI}"]
+    healthcheck:
+      test: ["CMD", "smbcontrol", "smbd", "ping"]
+      interval: 10s
+      timeout: 5s
+    ports:
+      - "127.0.0.1:${HOMELAB_SMB_PORT:-1445}:445"
+    volumes:
+      - type: bind
+        source: ./components/smb
+        target: /etc/samba
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOMELAB_INSTANCE_DIR:?Use the homelab CLI}/smb-password
+        target: /run/smb-password
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HOMELAB_SMB_SHARE_DIR:-${HOMELAB_INSTANCE_DIR:?Use the homelab CLI}/smb-share}
+        target: /shares
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /var/lib/samba
+    networks: [smb]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, NET_BIND_SERVICE, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
   qbittorrent:
     profiles: [optional]
     image: docker.io/linuxserver/qbittorrent:v5.3.0-ls484@sha256:e887804fa9de4c60f5f0fb1f3a7e4febe40a8f69fe736f70c4e8589b1f868dab
@@ -202,6 +238,7 @@ services:
 
 networks:
   default:
+  smb:
   vault:
     internal: true
   immich:

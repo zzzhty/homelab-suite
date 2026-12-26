@@ -15,7 +15,7 @@ import apply_guard
 import apply_history
 import effective_plan
 from instance_paths import instance_path
-from instance_config import (DEFAULT_SERVICES, IMMICH_SERVICES, PROJECT, SERVICES, WEB_PORTS,
+from instance_config import (DEFAULT_SERVICES, IMMICH_SERVICES, PROJECT, SERVICE_PORTS, SERVICES,
                              private_config, storage_paths, validate_inputs)
 
 ROOT = Path(__file__).resolve().parent
@@ -102,9 +102,9 @@ def apply_selection(argv, env, project, instance, snapshot, resources, credentia
             print("Comparison with the last successful local apply:")
             print("\n".join(effective_plan.compare(snapshot, record["successful"])))
         print("Applying selected services:", ", ".join(snapshot), flush=True)
-        command = RUN["apply"]
-        if "immich" in snapshot:
-            command = ("up", "-d", "--wait", "--wait-timeout", "180")
+        command = ("up", "-d") if "immich" in snapshot else RUN["apply"]
+        if "immich" in snapshot or "smb" in snapshot or {"vaultwarden", "gateway"} <= snapshot.keys():
+            command = (*command, "--wait", "--wait-timeout", "180")
         try:
             result = subprocess.run([*argv, *command, *snapshot], env=env | credentials, pass_fds=lock_fds,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -154,7 +154,9 @@ def main():
     selection.add_argument("--private-config", action="store_true",
                            help="Read project and services from the instance's private.toml")
     selection.add_argument("--project", help="Instance suffix; prefixed with homelab-")
-    parser.add_argument("services", nargs="*", metavar="SERVICE")
+    parser.add_argument("services", nargs="*", metavar="SERVICE",
+                        help="With --project, select from " + ", ".join(SERVICES) +
+                             " (default: " + ", ".join(DEFAULT_SERVICES) + ")")
     args = parser.parse_intermixed_args()
     if any(service not in SERVICES for service in args.services):
         parser.error("unknown service; choose from " + ", ".join(SERVICES), safe=True)
@@ -167,7 +169,7 @@ def main():
         if args.private_config:
             suffix, selected, ports, storage = private_config(path)
         else:
-            ports, storage = WEB_PORTS, {}
+            ports, storage = SERVICE_PORTS, {}
             suffix = args.project
             selected = tuple(dict.fromkeys(args.services)) or DEFAULT_SERVICES
         if not PROJECT.fullmatch(suffix):
@@ -184,7 +186,7 @@ def main():
                 "-f", str(ROOT / "compose.yaml"), "-p", project]
         if any(service in ("qbittorrent", "libretv") for service in selected):
             argv += ["--profile", "optional"]
-        for profile in ("immich", "vaultwarden", "gateway"):
+        for profile in ("immich", "smb", "vaultwarden", "gateway"):
             if profile in selected:
                 argv += ["--profile", profile]
         targets = tuple(

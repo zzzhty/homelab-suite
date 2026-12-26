@@ -2,9 +2,13 @@
 
 The [operator guide](suite/README.md) describes the current supported workflow.
 The baseline provides guided setup, offline effective plans, storage and project
-ownership guards, private apply history, and recovery instructions. Startup,
-repeat apply, storage refusal and the synthetic Immich restore are exercised
-by the three [container CI jobs](.github/workflows/homelab-starter.yml).
+ownership guards, private apply history, and recovery instructions.
+The [SMB share](suite/README.md#smb-file-sharing) and
+[Vaultwarden with Caddy](suite/README.md#vaultwarden-and-the-tls-gateway)
+are opt-in and publish only on loopback. The three
+[container CI jobs](.github/workflows/homelab-starter.yml) exercise startup,
+repeat apply, storage refusal, SMB access controls, vault discovery and the
+synthetic Immich restore.
 
 ## Verification and release
 

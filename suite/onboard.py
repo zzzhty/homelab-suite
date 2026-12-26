@@ -10,15 +10,17 @@ import subprocess
 import sys
 import tempfile
 
-from instance_config import (DEFAULT_SERVICES, LABEL, PASSWORD_FILES, PROJECT, SERVICES,
-                             STORAGE, WEB_PORTS, parse_config, private_config, storage_dir,
+from instance_config import (DEFAULT_SERVICES, LABEL, PASSWORD_FILES, PROJECT, SERVICE_PORTS,
+                             SERVICES, STORAGE, parse_config, private_config, storage_dir,
                              storage_paths, validate_inputs)
 from instance_paths import instance_location, instance_path
 
 
-def selection(names):
+def selection(names, *, expand_vault=True):
     if not names or any(name not in SERVICES for name in names) or len(set(names)) != len(names):
         raise ValueError("choose unique service names from the list")
+    if expand_vault and tuple(names) == ("vaultwarden",):
+        return ("vaultwarden", "gateway")
     if "gateway" in names or "vaultwarden" in names:
         if set(names) != {"vaultwarden", "gateway"}:
             raise ValueError("use a dedicated instance with vaultwarden and gateway together")
@@ -30,7 +32,7 @@ def render(project, services, ports, storage):
              f"project = {json.dumps(project)}", f"services = {json.dumps(services)}",
              "", "# Host ports on IPv4 loopback.", "[ports]"]
     for name in services:
-        if name in WEB_PORTS:
+        if name in SERVICE_PORTS:
             lines.append(f"{name} = {ports[name]}")
     roles = [role for role, (name, _) in STORAGE.items() if name in services]
     if roles:
@@ -60,9 +62,10 @@ def valid_name(value):
 
 def guide():
     project = ask("Project suffix", "demo", valid_name)
-    print("Apps: homepage (dashboard), copyparty (files), qbittorrent (downloads),")
-    print("      libretv (video), immich (photos). For a separate password vault")
-    print("      choose vaultwarden and gateway together. All web ports stay local.")
+    print("Apps: homepage (dashboard), copyparty (files), smb (Samba share),")
+    print("      qbittorrent (downloads), libretv (video), immich (photos).")
+    print("For a dedicated password vault, choose vaultwarden alone to include its HTTPS gateway.")
+    print("All published ports stay on IPv4 loopback.")
     services = ask("Services, separated by spaces or commas", " ".join(DEFAULT_SERVICES),
                    lambda text: selection(text.replace(",", " ").split()))
     ports = {}
@@ -75,8 +78,8 @@ def guide():
         return int(text)
 
     for name in services:
-        if name in WEB_PORTS:
-            ports[name] = ask(f"Port for {name}", str(WEB_PORTS[name]), port)
+        if name in SERVICE_PORTS:
+            ports[name] = ask(f"Port for {name}", str(SERVICE_PORTS[name]), port)
     storage = {}
 
     def folder(value):
@@ -152,12 +155,13 @@ def setup(argv):
     if template:
         parser.add_argument("--project", default="demo", help="project suffix (default: demo)")
         parser.add_argument("services", nargs="*", help="one or more of " + ", ".join(SERVICES))
-        parser.epilog = "Print TOML to stdout, or write only private.toml with --instance."
+        parser.epilog = ("Print TOML to stdout, or write only private.toml with --instance. "
+                         "Select vaultwarden alone to include its HTTPS gateway in a dedicated instance.")
     else:
         parser.epilog = "Start from an empty directory or review a directory containing only private.toml."
     args = parser.parse_args(argv[1:])
     if template:
-        raw = render(valid_name(args.project), selection(args.services or DEFAULT_SERVICES), WEB_PORTS, {})
+        raw = render(valid_name(args.project), selection(args.services or DEFAULT_SERVICES), SERVICE_PORTS, {})
         if not args.instance:
             sys.stdout.write(raw.decode())
             return 0
@@ -192,7 +196,8 @@ def setup(argv):
         raw = guide()
         config = parse_config(raw)
     project, services, ports, storage = config
-    selection(services)
+    # An existing template is preserved verbatim. Its selection must match the files we prepare.
+    selection(services, expand_vault=False)
     print(f"\nNew instance {destination} (homelab-{project})")
     for service in services:
         print(" ", service, f"127.0.0.1:{ports[service]}" if service in ports else "internal only")
@@ -210,11 +215,14 @@ def setup(argv):
     create(path, raw, config)
     if "copyparty" in services:
         print("Copyparty login: operator. Keep copyparty-password private.")
+    if "smb" in services:
+        print(f"SMB share: //127.0.0.1/share (TCP port {ports['smb']}). Login: homelab. Keep smb-password private.")
     if "immich" in services:
         print("immich-db-password is for the database, not the Immich web account.")
     if "qbittorrent" in services:
         print("After deployment, retrieve the temporary admin password from the private qBittorrent logs.")
     if "gateway" in services:
+        print(f"After deployment, open Vaultwarden at https://localhost:{ports['gateway']}/")
         print("Replace the test certificate before ongoing use. Vault registration stays disabled.")
     print("Instance prepared. Review the configuration and run:")
     print(f"{cli} plan --instance {destination} --private-config")

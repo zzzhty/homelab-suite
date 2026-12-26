@@ -235,7 +235,8 @@ sys.exit(int(os.environ['CONFIG_RC']) if 'config' in args else int(os.environ.ge
         self.assertFalse(calls)
 
     def test_private_compose_model_uses_only_selected_loopback_endpoints(self):
-        self.env.update(HOMELAB_FILES_DIR="/untrusted", HOMELAB_HOMEPAGE_PORT="1")
+        self.env.update(HOMELAB_FILES_DIR="/untrusted", HOMELAB_HOMEPAGE_PORT="1",
+                        HOMELAB_SMB_SHARE_DIR="/untrusted", HOMELAB_SMB_PORT="2")
         fake = self.instance.parent / "docker"
         fake.write_text("""#!/usr/bin/env python3
 import os, sys
@@ -244,16 +245,17 @@ os.execv(os.environ["REAL_DOCKER"], ["docker", *sys.argv[1:-1], "--format", "jso
 """)
         config = self.instance / "private.toml"
         ports = dict(homepage=13000, copyparty=18200, qbittorrent=18080,
-                     libretv=18899, immich=12283, gateway=18443)
+                     libretv=18899, immich=12283, gateway=18443, smb=14450)
         config.write_text('project="trial"\nservices=' + json.dumps([*ports, "vaultwarden"]) +
                           '\n[ports]\n' + ''.join(f'{k}={v}\n' for k,v in ports.items()) +
-                          '[storage]\nfiles="shared"\ndownloads="media"\nqbittorrent_config="settings"\n')
+                          '[storage]\nfiles="shared"\nsmb_share="shared"\ndownloads="media"\nqbittorrent_config="settings"\n')
         config.chmod(0o600)
-        for name in ("storage", "storage/files", "storage/files/shared", "storage/downloads",
+        for name in ("storage", "storage/files", "storage/files/shared", "storage/smb_share",
+                     "storage/smb_share/shared", "storage/downloads",
                      "storage/downloads/media", "storage/qbittorrent_config",
                      "storage/qbittorrent_config/settings", "tls", "vaultwarden"):
             (self.instance / name).mkdir(mode=0o700)
-        for name in ("immich-db-password", "libretv-password", "tls/server.crt", "tls/server.key"):
+        for name in ("immich-db-password", "libretv-password", "smb-password", "tls/server.crt", "tls/server.key"):
             file = self.instance / name
             file.write_text("S" * 32)
             file.chmod(0o600)
@@ -269,7 +271,15 @@ os.execv(os.environ["REAL_DOCKER"], ["docker", *sys.argv[1:-1], "--format", "jso
         self.assertEqual(home["HOMEPAGE_ALLOWED_HOSTS"], "127.0.0.1:13000")
         self.assertEqual(home["HOMEPAGE_VAR_COPYPARTY_URL"], "http://127.0.0.1:18200/")
         self.assertEqual(apps["vaultwarden"]["environment"]["DOMAIN"], "https://localhost:18443")
+        smb = apps["smb"]
+        self.assertEqual(set(smb["networks"]), {"smb"})
+        self.assertEqual([v["target"] for v in smb["volumes"] if not v.get("read_only")], ["/shares"])
+        password, = [v for v in smb["volumes"] if v["target"] == "/run/smb-password"]
+        self.assertTrue(password["read_only"])
+        self.assertFalse(password["bind"]["create_host_path"])
+        self.assertEqual(password["source"], str(self.instance / "smb-password"))
         for service, target, folder in (("copyparty", "/w", "files/shared"),
+                                        ("smb", "/shares", "smb_share/shared"),
                                         ("qbittorrent", "/downloads", "downloads/media"),
                                         ("qbittorrent", "/config", "qbittorrent_config/settings")):
             mount, = [v for v in apps[service]["volumes"] if v["target"] == target]
@@ -738,6 +748,60 @@ sys.exit(int(os.environ['CONFIG_RC']))
         self.assertEqual(calls[-1][-5:], ["up", "-d", "--no-deps", "homepage", "copyparty"])
         self.assertNotIn("--profile", calls[-1])
 
+    def test_smb_rejects_unsafe_password_and_share_before_docker(self):
+        self.env["HOMELAB_SMB_PASSWORD"] = "inherited"
+        share = self.instance / "smb-share"
+        share.mkdir(mode=0o700)
+        password = self.instance / "smb-password"
+
+        def refused():
+            result, calls = self.run_cli("apply", "smb")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(calls)
+
+        refused()
+        password.symlink_to(self.password)
+        refused()
+        password.unlink()
+        self.password.rename(password)
+        password.chmod(0o644)
+        refused()
+        password.chmod(0o600)
+        share.rmdir()
+        share.symlink_to(self.instance)
+        refused()
+
+    def test_smb_is_opt_in_and_preserves_storage_and_recovery(self):
+        password = self.password.rename(self.instance / "smb-password")
+        (self.instance / "smb-share").mkdir(mode=0o700)
+        plan, _ = self.run_cli("plan", "smb", offline=True)
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertIn("Selected: smb\n", plan.stdout)
+        self.assertIn("Port: 127.0.0.1:1445 -> 445/tcp", plan.stdout)
+        self.assertIn("Bind: smb-share -> /shares (rw)", plan.stdout)
+        result, calls = self.run_cli("apply", "smb")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[-1][7:], ["--profile", "smb", "up", "-d", "--no-deps",
+                                        "--wait", "--wait-timeout", "180", "smb"])
+        history = (self.instance / ".homelab/homelab-trial.json").read_text()
+        for hidden in ("smb-password", str(self.instance), password.read_text().strip()):
+            self.assertNotIn(hidden, plan.stdout + plan.stderr + result.stdout + result.stderr + history)
+
+        for folder in ("storage", "storage/smb_share", "storage/smb_share/new"):
+            (self.instance / folder).mkdir(mode=0o700)
+        config = self.instance / "private.toml"
+        config.write_text('project="trial"\nservices=["smb"]\nstorage.smb_share="new"\n')
+        config.chmod(0o600)
+        result, calls = self.run_cli("apply", private=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("storage change for smb at /shares", result.stderr)
+        self.assert_read_only(calls)
+        password.unlink()
+        for action in ("status", "stop"):
+            result, calls = self.run_cli(action, "smb")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls[-1][-1], "smb")
+
     def test_vault_and_gateway_are_separately_selected_and_recoverable(self):
         self.password.unlink()
         for service in ("vaultwarden", "gateway"):
@@ -768,6 +832,10 @@ sys.exit(int(os.environ['CONFIG_RC']))
         for hidden in ("server.key", "server.crt", "private fixture", str(self.instance), str(ROOT),
                        "SIGNUPS_ALLOWED", "environment"):
             self.assertNotIn(hidden, result.stdout + result.stderr)
+        result, calls = self.run_cli("apply", "vaultwarden", "gateway")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--wait", calls[-1])
+        self.assertEqual(calls[-1][-2:], ["vaultwarden", "gateway"])
         key.unlink()
         key.symlink_to("server.crt")
         self.assertNotEqual(self.run_cli("plan", "gateway")[0].returncode, 0)

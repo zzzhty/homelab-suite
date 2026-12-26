@@ -16,8 +16,12 @@ Use Python 3.11+ as a non-root user on Linux. From the repository root:
 Accept the defaults to prepare Homepage and Copyparty in a new private
 directory. The wizard previews its choices before writing, generates
 password files locally and prints a `plan` command. It never starts Docker.
-Use a separate instance for Vaultwarden and Caddy. Their local test
-certificate requires OpenSSL.
+
+- Choose [`smb`](suite/README.md#smb-file-sharing) for a private SMB3 share
+  on `127.0.0.1:1445`. It has its own directory and password.
+- Choose [`vaultwarden`](suite/README.md#vaultwarden-and-the-tls-gateway) in a
+  separate instance. The wizard includes Caddy at `https://localhost:8443`
+  and uses OpenSSL to generate a temporary test certificate.
 
 Prefer editing a template? Choose an unused path outside Git, edit the
 generated TOML and run setup to prepare only the selected resources.
@@ -32,7 +36,7 @@ instance="$HOME/homelab-media"
 
 - [Guided setup](suite/README.md#guided-setup) covers choices, cancellation and recovery.
 - [Private configuration](suite/README.md#private-configuration) describes ports and storage.
-- [Optional apps](suite/README.md#optional-apps) covers qBittorrent, LibreTV, Immich and the vault.
+- [Optional apps](suite/README.md#optional-apps) also covers qBittorrent, LibreTV and Immich.
 
 ## Preview a disposable instance
 

@@ -77,10 +77,47 @@ class SetupTests(unittest.TestCase):
             self.cli("template", "--instance", parent / "unsafe", ok=False)
             self.assertFalse((parent / "unsafe").exists())
 
+    def test_smb_prepares_only_its_share_and_private_login(self):
+        template = tomllib.loads(self.cli("template", "smb"))
+        self.assertEqual(template["services"], ["smb"])
+        self.assertEqual(template["ports"], {"smb": 1445})
+        self.cli("template", "smb", "vaultwarden", "gateway", ok=False)
+        result = self.cli("onboard", "--instance", self.instance,
+                          reply="files\nsmb\n14450\nphotos\ny\n")
+        raw = (self.instance / "private.toml").read_text()
+        self.assertEqual(tomllib.loads(raw)["ports"], {"smb": 14450})
+        share = self.instance / "storage/smb_share/photos"
+        self.assertEqual(stat.S_IMODE(share.stat().st_mode), 0o700)
+        password = self.instance / "smb-password"
+        self.assertEqual(stat.S_IMODE(password.stat().st_mode), 0o600)
+        self.assertRegex(password.read_text().strip(), r"^[a-zA-Z0-9]{24,64}$")
+        self.assertNotIn(password.read_text().strip(), raw + result)
+        self.assertEqual(set(self.instance.glob("*-password")), {password})
+        self.assertFalse((self.instance / "files").exists())
+
+    def test_new_vault_includes_https_without_selecting_other_apps(self):
+        template = tomllib.loads(self.cli("template", "vaultwarden"))
+        self.assertEqual(template["services"], ["vaultwarden", "gateway"])
+        self.assertEqual(template["ports"], {"gateway": 8443})
+        self.cli("template", "homepage", "vaultwarden", ok=False)
+        result = self.cli("onboard", "--instance", self.instance, reply="vault\nvaultwarden\n9443\ny\n")
+        self.assertIn("https://localhost:9443", result)
+        config = tomllib.loads((self.instance / "private.toml").read_text())
+        self.assertEqual(config["services"], ["vaultwarden", "gateway"])
+        self.assertEqual(config["ports"], {"gateway": 9443})
+        self.assertTrue((self.instance / "tls/server.key").is_file())
+        self.assertFalse(list(self.instance.glob("*-password")))
+
     def test_vault_pair_and_failed_certificate_do_not_leave_partial_instance(self):
         args = ("--instance", self.instance)
         self.cli("template", *args, "gateway", ok=False)
         self.cli("template", *args, "vaultwarden", "gateway")
+        config = self.instance / "private.toml"
+        pair = config.read_text()
+        config.write_text('project="vault"\nservices=["vaultwarden"]\n')
+        self.cli("onboard", *args, reply="yes\n", ok=False)
+        self.assertEqual(list(self.instance.iterdir()), [config])
+        config.write_text(pair)
         broken = self.base / "openssl"
         broken.write_text("#!/bin/sh\nexit 1\n")
         broken.chmod(0o700)

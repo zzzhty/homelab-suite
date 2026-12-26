@@ -13,7 +13,8 @@ non-root user. Both setup commands work offline without the Docker daemon.
 | Command | Result |
 | --- | --- |
 | `./homelab template` | Print a valid TOML example without writing files |
-| `./homelab template --project video libretv` | Print a selection-specific template |
+| `./homelab template --project files smb` | Print a template for an authenticated SMB share |
+| `./homelab template --project vault vaultwarden` | Print a dedicated Vaultwarden and HTTPS gateway template |
 | `./homelab template --instance "$HOME/my-lab"` | Write only a private configuration file |
 | `./homelab onboard` | Choose a destination, project, apps, ports and storage interactively |
 | `./homelab onboard --instance "$HOME/my-lab"` | Review an edited template or start the wizard at that location |
@@ -32,13 +33,15 @@ selects a [role-specific directory](#storage). Review the summary and type
 Check port availability yourself before deploying.
 
 Setup creates only the required directories and generates separate random
-password files for Copyparty, LibreTV and the Immich database when selected.
+password files for Copyparty, SMB, LibreTV and the Immich database when selected.
 They stay in the instance with mode 0600 and are never printed. Copyparty
 uses the account `operator`. qBittorrent issues its own temporary credentials
 after deployment. Manage application accounts separately.
 
-For a dedicated vault, choose `vaultwarden gateway` together. Setup uses
-OpenSSL to generate a one-day self-signed localhost certificate for testing.
+For a dedicated vault, choose `vaultwarden` in the wizard or `template`.
+Both write `services = ["vaultwarden", "gateway"]`. Keep both names if
+editing the template by hand. Setup uses OpenSSL to generate a one-day
+self-signed localhost certificate for testing.
 It does not install a trust anchor, enable sign-ups or create an account.
 Supply trusted TLS material for ongoing use.
 
@@ -202,8 +205,8 @@ services = ["homepage", "copyparty"]
 ```
 
 Use the same options for `apply`, `status` and `stop`. Inspect the plan before
-applying. All seven service names are supported. Selecting `immich` includes
-its dependencies. Removing a name from this file does not stop that service.
+applying. Selecting `immich` includes its dependencies. Removing a name from
+this file does not stop that service.
 Keep the vault in a dedicated instance as described below.
 
 See [private.example.toml](private.example.toml) for a complete file.
@@ -212,11 +215,13 @@ the two optional tables below, unknown keys are rejected. The file must be
 owned by the caller, at most 16 KiB, and cannot be a symlink. Do not include
 passwords, TLS keys, arbitrary paths, environment variables or shell commands.
 
-### Web ports
+<a id="web-ports"></a>
+
+### Service ports
 
 The optional `[ports]` table assigns unique host ports from 1024 to 65535.
 The defaults are homepage 3000, copyparty 8200, qbittorrent 8080, libretv
-8899, immich 2283 and gateway 8443. Configure selected services only. All
+8899, immich 2283, smb 1445 and gateway 8443. Configure selected services only. All
 bindings stay on 127.0.0.1. Internal service ports are unchanged. The CLI
 does not check whether another process has claimed a port.
 
@@ -234,6 +239,7 @@ underscores or hyphens (48 characters maximum).
 | Key | Default inside the instance | With a configured name |
 | --- | --- | --- |
 | `files` | `files` | `storage/files/<name>` |
+| `smb_share` | `smb-share` | `storage/smb_share/<name>` |
 | `downloads` | `downloads` | `storage/downloads/<name>` |
 | `qbittorrent_config` | `qbittorrent-config` | `storage/qbittorrent_config/<name>` |
 
@@ -262,7 +268,8 @@ The [container workflow](../.github/workflows/homelab-starter.yml) has three
 container jobs plus a redacted secret scan of the committed public tree. Run container checks only on disposable runners:
 
 - `starter`: `bash tests/smoke.sh` checks loopback access, authentication,
-  and that rejecting a storage switch leaves the original share working.
+  the storage guard, SMB share isolation and Vaultwarden HTTPS discovery.
+  The SMB test uses the client included in the pinned server image.
 - `immich`: `bash tests/immich-smoke.sh` checks startup and repeat apply.
 - `immich-restore`: `bash tests/immich-restore.sh` requires a GitHub-hosted
   Actions runner and exercises a synthetic database and media restore.
@@ -301,6 +308,47 @@ openssl rand -hex 16 > "$instance/libretv-password"  # new instance only
 Select the optional apps explicitly for status and stop as well. Use a disposable
 host for testing if the listed ports are already used. This does not migrate an
 existing download queue, media sources, browser state, or home credentials.
+
+### SMB file sharing
+
+Choose `smb` alone or with other non-vault apps. The container serves one
+read/write share named `share` on TCP `127.0.0.1:1445`. It requires encrypted
+SMB3 and the account `homelab`. Anonymous access and following symlinks are
+disabled. Host Samba accounts, ports and shares are left alone.
+
+For a new instance, run these commands from the suite directory. Edit
+`ports.smb` or `storage.smb_share` in the generated template before onboarding
+if you need a different port or folder.
+
+```sh
+instance="$HOME/homelab-files"
+./homelab template --instance "$instance" --project files smb
+./homelab onboard --instance "$instance"
+./homelab plan --instance "$instance" --private-config
+```
+
+After reviewing the plan, start the service and connect from the same host
+with a recent Samba client. The CLI waits for the Samba daemon to respond.
+Substitute your chosen port if you changed it.
+
+```sh
+./homelab apply --instance "$instance" --private-config
+./homelab status --instance "$instance" --private-config
+PASSWD_FILE="$instance/smb-password" smbclient //127.0.0.1/share \
+  -p 1445 -U homelab --client-protection=encrypt
+```
+
+The default share is `$instance/smb-share` (0700), separate from Copyparty's
+`files` directory. Only the shared directory is writable on the host. The
+container maps the SMB account to your user and group IDs and reads
+`$instance/smb-password` (0600) at startup. Keep it outside the share.
+
+To add SMB to an existing non-vault instance, create the private directory
+and password file before selecting `smb`. Generate a new password with
+`openssl rand -hex 24` under `umask 077`. Never overwrite an existing
+password. Review the plan before applying.
+Use `./homelab stop --instance "$instance" --private-config` to stop all
+services selected in the template. The shared files stay in place.
 
 ### Immich
 
@@ -353,30 +401,32 @@ at `https://localhost:8443` on IPv4 loopback. It does not publish the other
 applications. The instance directory must be outside Git and separate from
 the source tree. Use a dedicated project and private instance for a vault.
 
-For an initial local test, create a disposable certificate. For ongoing use
-supply a trusted server certificate and private key for localhost. Keep the
+The example below creates a new instance with a disposable certificate.
+Applying both services waits for the backend health check. The first check
+can take about a minute. The final request tests the HTTPS gateway.
+For ongoing use, supply a trusted server certificate and private key for
+localhost in `tls/server.crt` and `tls/server.key`. Keep the
 signing authority, credentials, backup repository and recovery key separate.
 Never put real instance files in a checkout.
 
-```bash
-umask 077
-instance=$(mktemp -d)
-mkdir "$instance/vaultwarden" "$instance/tls"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
-  -subj /CN=localhost -addext subjectAltName=DNS:localhost \
-  -keyout "$instance/tls/server.key" -out "$instance/tls/server.crt"
-args=(--instance "$instance" --project vault-demo)
-./homelab plan "${args[@]}" vaultwarden gateway
-./homelab apply "${args[@]}" vaultwarden gateway
-./homelab status "${args[@]}" vaultwarden gateway
-curl --noproxy '*' --cacert "$instance/tls/server.crt" --retry 8 --retry-all-errors \
+```sh
+instance="$HOME/homelab-vault"
+./homelab template --instance "$instance" --project vault vaultwarden
+./homelab onboard --instance "$instance"
+./homelab plan --instance "$instance" --private-config
+# Review the plan before continuing.
+./homelab apply --instance "$instance" --private-config
+./homelab status --instance "$instance" --private-config
+curl --noproxy '*' -4 --cacert "$instance/tls/server.crt" --retry 8 --retry-all-errors \
   --fail https://localhost:8443/alive
 ```
 
 A new vault is empty. Signup, invitations, admin access and mobile push
 are disabled. Account enrollment requires a separate, controlled provisioning
-step. No other service receives access to vault data. Always name the services
-when managing this project, including `./homelab stop "${args[@]}" gateway vaultwarden`.
+step. No other service receives access to vault data. Use
+`./homelab stop --instance "$instance" --private-config` to stop both services.
+With explicit `--project` commands, `vaultwarden` still selects only the backend.
+Name `vaultwarden gateway` together to manage the pair.
 Keep the instance and its Docker ownership marker for subsequent use.
 
 #### Vault data recovery

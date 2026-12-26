@@ -1,9 +1,9 @@
 # Copy to a private instance outside Git as private.toml (0600).
-# Generate the Copyparty password separately. Never store secrets here.
+# Run onboard before first use to generate private files. Never store secrets here.
 project = "demo"
 services = ["homepage", "copyparty"]
 
-# Optional host ports. All published web interfaces stay on loopback.
+# Optional host ports. All published ports stay on IPv4 loopback.
 [ports]
 homepage = 13000
 copyparty = 18200
@@ -11,6 +11,7 @@ copyparty = 18200
 # qbittorrent = 18080
 # libretv = 18899
 # immich = 12283
+# smb = 14450
 # For a separate project with services = ["vaultwarden", "gateway"]:
 # gateway = 18443
 
@@ -18,5 +19,6 @@ copyparty = 18200
 # first. Omit the table to keep the original default instance paths.
 [storage]
 # files = "shared"
+# smb_share = "documents"
 # downloads = "incoming"
 # qbittorrent_config = "client"

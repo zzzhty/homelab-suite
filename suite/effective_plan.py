@@ -5,7 +5,7 @@ import re
 import subprocess
 import sys
 
-from instance_config import IMMICH_SERVICES, LABEL, SERVICES, STORAGE
+from instance_config import IMMICH_SERVICES, LABEL, PASSWORD_FILES, SERVICES, STORAGE
 
 ROOT = Path(__file__).resolve().parent
 SERVICE_NAMES = frozenset((*SERVICES, *IMMICH_SERVICES))
@@ -13,7 +13,8 @@ DATA_ROOTS = {default for _, default in STORAGE.values()} | {"vaultwarden"}
 PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 VOLUME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}")
 PORT = re.compile(r"(?:127\.0\.0\.1|\*):([0-9]{1,5}) -> ([0-9]{1,5})/(?:tcp|udp)")
-HIDDEN_BINDS = {"copyparty": {"/run/copyparty-password": "copyparty-password"},
+HIDDEN_BINDS = {"copyparty": {"/run/copyparty-password": PASSWORD_FILES["copyparty"]},
+                "smb": {"/run/smb-password": PASSWORD_FILES["smb"]},
                 "gateway": {f"/etc/caddy/{name}": f"tls/{name}" for name in ("server.crt", "server.key")}}
 
 
